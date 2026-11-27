@@ -255,26 +255,20 @@ describe("fresh installation", () => {
     const { sqlite, db } = freshInstallation();
     addUser(sqlite, "usr_owner", "admin");
 
-    await ensureUserWorkspace(db, "usr_owner", "admin", "fr-FR,fr;q=0.9");
+    await ensureUserWorkspace(db, "usr_owner", "admin", "it-IT,it;q=0.9");
 
     expect(notebookNames(sqlite).inbox).toBe("Inbox");
     expect(welcome(sqlite).title).toBe("Welcome to EdgeEver");
   });
 
-  test("defaults to the English seed when the client sends no language", async () => {
+  test("keeps the Chinese seed when the client sends no language", async () => {
     const { sqlite, db } = freshInstallation();
     addUser(sqlite, "usr_owner", "admin");
 
     await ensureUserWorkspace(db, "usr_owner", "admin", undefined);
 
-    expect(notebookNames(sqlite)).toEqual({
-      inbox: "Inbox",
-      "work-projects": "Work Projects",
-      "learning-resources": "Learning Resources",
-      "creative-ideas": "Creative Ideas",
-      "personal-life": "Personal Life",
-    });
-    expect(welcome(sqlite).title).toBe("Welcome to EdgeEver");
+    expect(notebookNames(sqlite)).toEqual(CHINESE_NOTEBOOKS);
+    expect(welcome(sqlite).title).toBe("欢迎来到 EdgeEver");
     expect(pendingWorkspaces(sqlite)).toEqual([]);
   });
 });

@@ -29,6 +29,7 @@ export const DESKTOP_RPC_METHODS = [
   "notebook.create",
   "notebook.update",
   "notebook.delete",
+  "notebook.trash",
   "notebook.restore",
   "template.list",
   "template.cache",
@@ -36,6 +37,7 @@ export const DESKTOP_RPC_METHODS = [
   "template.update",
   "template.delete",
   "resource.list",
+  "resource.integrity",
   "resource.cache",
   "resource.delete",
   "tag.list",
@@ -96,6 +98,7 @@ export type DesktopRpcResponses = {
   "notebook.create": { notebook: Notebook };
   "notebook.update": { notebook: Notebook };
   "notebook.delete": { ok: true };
+  "notebook.trash": { ok: true };
   "notebook.restore": { notebook: Notebook };
   "template.list": { templates: MemoTemplate[] };
   "template.cache": { template: MemoTemplate };
@@ -103,6 +106,7 @@ export type DesktopRpcResponses = {
   "template.update": { template: MemoTemplate };
   "template.delete": { ok: true };
   "resource.list": { resources: ResourceListItem[]; summary: ResourceStorageSummary };
+  "resource.integrity": { byteSize: number; sha256: string | null } | null;
   "resource.cache": { ok: true };
   "resource.delete": { ok: true };
   "tag.list": { tags: import("./types").TagSummary[] };
@@ -145,6 +149,7 @@ export type DesktopRpcParams = {
   "notebook.create": { name: string; parentId?: string | null };
   "notebook.update": { notebookId: string; name?: string; parentId?: string | null; sortOrder?: number };
   "notebook.delete": { notebookId: string };
+  "notebook.trash": { notebookId: string };
   "notebook.restore": { notebookId: string };
   "template.list": Record<string, never>;
   "template.cache": { template: MemoTemplate };
@@ -152,6 +157,7 @@ export type DesktopRpcParams = {
   "template.update": { templateId: string; name?: string; description?: string | null; title?: string | null; contentMarkdown?: string; tags?: string[] };
   "template.delete": { templateId: string };
   "resource.list": { limit?: number };
+  "resource.integrity": { resourceId: string };
   "resource.cache": { resource: import("./types").Resource };
   "resource.delete": { resourceId: string };
   "tag.list": Record<string, never>;
@@ -202,7 +208,7 @@ export type DesktopRpcContractIsComplete =
 
 export type DesktopOutboxItem = {
   id: number;
-  kind: "memo.create" | "memo.update" | "memo.delete" | "memo.restore" | "memo.move" | "memo.deleteBatch" | "memo.emptyTrash" | "memo.pinBatch" | "memo.merge" | "notebook.create" | "notebook.update" | "notebook.delete" | "notebook.restore" | "template.create" | "template.update" | "template.delete" | "tag.rename" | "tag.delete";
+  kind: "memo.create" | "memo.update" | "memo.delete" | "memo.restore" | "memo.move" | "memo.deleteBatch" | "memo.emptyTrash" | "memo.pinBatch" | "memo.merge" | "notebook.create" | "notebook.update" | "notebook.delete" | "notebook.trash" | "notebook.restore" | "template.create" | "template.update" | "template.delete" | "tag.rename" | "tag.delete";
   entityId: string;
   payload: Record<string, unknown>;
   attemptCount: number;

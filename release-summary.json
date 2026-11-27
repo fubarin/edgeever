@@ -1,23 +1,26 @@
 {
-  "version": "2.16.1",
+  "version": "2.33.0",
   "changes": {
     "en-US": [
-      "Preserve unsaved mind-map, flowchart and architecture edits during synchronization, including new-note creation. Thanks @sivdead (#742); fixes #737.",
-      "Preserve infographic drafts and active input during synchronization, and refresh remote changes when the editor is idle.",
-      "Reduce database reads during backups while preserving consistency checks, and improve desktop backup network diagnostics.",
-      "Reduce repeated database counts during pagination, exports, synchronization and task-history polling. Upgrading the server applies migration 0084 with a one-time task-count backfill."
+      "On Web and desktop, deleting a notebook also deletes its subnotebooks and moves all their notes to the trash. For self-hosted instances, upgrade the server before upgrading the desktop app.",
+      "Desktop users can create subnotebooks offline. They appear in the sidebar immediately and sync when the connection returns.",
+      "Desktop sync sends large batches of note deletions in smaller groups and can resume after a partial sync.",
+      "Desktop sync feedback opens GitHub reliably when diagnostics are long and lets you copy the full report.",
+      "The EdgeEver website adds an open-source note-taking app comparison and makes guides easier to find in English and Chinese."
     ],
     "zh-CN": [
-      "修复思维导图、流程图及架构图在同步和新建笔记时丢失未保存编辑的问题。感谢 @sivdead（#742）；修复 #737。",
-      "修复信息图同步时的草稿与输入丢失问题，并在空闲时正确显示远端更新。",
-      "减少备份过程中的数据库读取，保留一致性检查，并改善桌面备份网络故障诊断。",
-      "减少分页、导出、同步和任务历史轮询中的重复数据库计数。服务端升级会执行迁移 0084，一次性回填任务计数。"
+      "Web 和桌面端删除笔记本时，会一并删除其子笔记本，并将其中的所有笔记移入回收站。自托管用户请先升级服务端，再升级桌面端。",
+      "桌面端断网时可以新建子笔记本，创建后立即显示在侧栏，恢复联网后自动同步。",
+      "桌面端分批同步大量笔记的删除操作，部分同步成功后仍可续传。",
+      "桌面端的同步反馈在诊断信息过长时仍可打开 GitHub，并可复制完整报告。",
+      "EdgeEver 官网上线开源笔记应用对比指南，并优化中英文指南入口。"
     ],
     "ja": [
-      "同期中や新規ノート作成時に、マインドマップ・フローチャート・構成図の未保存の編集が失われる問題を修正しました。",
-      "インフォグラフィックの同期中に下書きや入力が失われる問題を修正し、編集中でない場合はリモートの変更を正しく反映します。",
-      "バックアップの整合性チェックを維持しながらデータベース読み取りを削減し、デスクトップのネットワーク障害診断を改善しました。",
-      "ページ送り・エクスポート・同期・タスク履歴のポーリング時の重複集計を削減しました。サーバー更新時にマイグレーション0084でタスク件数を一度だけ集計します。"
+      "Web 版とデスクトップ版では、ノートブックを削除すると、配下のノートブックも削除され、その中のノートはすべてごみ箱に移動します。セルフホスト環境では、デスクトップアプリより先にサーバーを更新してください。",
+      "デスクトップ版でオフラインでも子ノートブックを作成できます。作成後すぐにサイドバーに表示され、再接続時に同期されます。",
+      "デスクトップ版では、大量のノート削除を小分けにして同期し、一部の同期が済んだ状態から再開できます。",
+      "デスクトップ版の同期フィードバックでは、診断情報が長くても GitHub を開けます。完全なレポートもコピーできます。",
+      "EdgeEver のサイトにオープンソースのノートアプリ比較ガイドを追加し、英語版と中国語版のガイドへの導線を改善しました。"
     ]
   }
 }

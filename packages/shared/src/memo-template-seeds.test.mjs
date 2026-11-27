@@ -15,7 +15,7 @@ describe("memo template seeds", () => {
     expect(localizeMemoTemplateSeed(DEFAULT_MEMO_TEMPLATE_SEEDS[0], "ja-JP").title).toBe("ひらめきメモ");
     expect(localizeMemoTemplateSeed(DEFAULT_MEMO_TEMPLATE_SEEDS[0], "pl-PL").title).toBe("Szybka notatka");
     expect(localizeMemoTemplateSeed(DEFAULT_MEMO_TEMPLATE_SEEDS[0], "ko-KR").title).toBe("Quick Spark");
-    expect(localizeMemoTemplateSeed(DEFAULT_MEMO_TEMPLATE_SEEDS[0], null).title).toBe("Quick Spark");
+    expect(localizeMemoTemplateSeed(DEFAULT_MEMO_TEMPLATE_SEEDS[0], null).title).toBe("灵感速记");
   });
 
   test("uses workspace-scoped deterministic ids", () => {
@@ -40,7 +40,8 @@ describe("memo template seeds", () => {
     test("shows an unedited default template in the viewer's language, whatever language it was stored in", () => {
       expect(localizeDefaultMemoTemplate(stored("zh-CN"), "pl-PL")).toEqual(stored("pl"));
       expect(localizeDefaultMemoTemplate(stored("pl"), "ja")).toEqual(stored("ja"));
-      expect(localizeDefaultMemoTemplate(stored("ja"), "fr-FR")).toEqual(stored("en-US"));
+      expect(localizeDefaultMemoTemplate(stored("ja"), "fr-FR")).toEqual(stored("fr"));
+      expect(localizeDefaultMemoTemplate(stored("ja"), "it-IT")).toEqual(stored("en-US"));
     });
 
     test("keeps templates the user edited or created as they are", () => {

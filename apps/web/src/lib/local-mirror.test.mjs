@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { NotebookNotEmptyError } from "./notebook-delete.ts";
 import { IDBKeyRange, indexedDB } from "fake-indexeddb";
 
 globalThis.indexedDB = indexedDB;
@@ -376,13 +377,9 @@ describe("local mirror", () => {
     await notebook("blocked", null, "仍有笔记");
     await notebook("blocked-child", "blocked", "子笔记本");
     await createLocalMemo(scope, { notebookId: "blocked-child", title: "还在", tags: [] });
-    const trashedIds = await deleteLocalNotebookTree(scope, "blocked");
-    expect(new Set(trashedIds)).toEqual(new Set(["blocked-child", "blocked"]));
-    expect(await getLocalNotebook(scope, "blocked")).toBeNull();
-    expect(await getLocalNotebook(scope, "blocked-child")).toBeNull();
-    await expect(listLocalMemos(scope, { trash: true, limit: 50 })).resolves.toMatchObject({
-      memos: [expect.objectContaining({ title: "还在" })],
-    });
+    await expect(deleteLocalNotebookTree(scope, "blocked")).rejects.toBeInstanceOf(NotebookNotEmptyError);
+    expect(await getLocalNotebook(scope, "blocked")).not.toBeNull();
+    expect(await getLocalNotebook(scope, "blocked-child")).not.toBeNull();
   });
 
   test("does not restore a notebook that is waiting to be deleted", async () => {
@@ -409,6 +406,7 @@ describe("local mirror", () => {
       [notebook("exam", null, "注册考试"), notebook("law", "exam", "法律法规"), notebook("games", null, "游戏")],
       new Set(["exam", "law"]),
       new Set(["local_new"]),
+      new Set(),
     );
 
     expect(await getLocalNotebook(scope, "exam")).toBeNull();

@@ -1,4 +1,6 @@
+import { clearAiBodyDraftScope } from "./ai-body-draft-store";
 import {
+  DEFAULT_MEMO_TITLE,
   createExcerpt,
   docToMarkdown,
   docToText,
@@ -27,7 +29,7 @@ import type { MemoFilterMode, MemoSortMode } from "@/lib/app-helpers";
 import { api, type SyncChangesResponse } from "@/lib/api";
 import { localDb, selectNewestLocalDraft, type LocalDraft, type LocalMemo, type LocalNotebook, type LocalResource, type LocalRevision } from "@/lib/local-db";
 import { cacheLocalResourceBytes, localResourceUrl, removeCachedLocalResourceBytes } from "@/lib/local-resource-cache";
-import { notebooksBlockedByPendingDeletes } from "@/lib/notebook-delete";
+import { NotebookNotEmptyError, notebooksBlockedByPendingDeletes } from "@/lib/notebook-delete";
 import { isBrowserOffline } from "@/lib/network-status";
 import { parseTagsText } from "@/lib/utils";
 import { createClientUuid } from "@/lib/client-id";
@@ -260,7 +262,7 @@ export const listLocalMemos = async (scope: string, params: LocalMemoListParams)
     if (params.filter === "tagged" && memo.tags.length === 0) return false;
     if (params.filter === "untagged" && memo.tags.length > 0) return false;
     if (params.filter === "pinned" && !memo.isPinned) return false;
-    if (q && ![memo.title, memo.excerpt, memo.contentText, memo.tags.join(" ")].some((value) => value?.toLocaleLowerCase().includes(q))) return false;
+    if (q && ![memo.title || DEFAULT_MEMO_TITLE, memo.excerpt, memo.contentText, memo.tags.join(" ")].some((value) => value?.toLocaleLowerCase().includes(q))) return false;
     return true;
   });
 
@@ -574,26 +576,27 @@ export const deleteLocalNotebook = async (scope: string, notebookId: string) => 
 const isProtectedInboxNotebook = (notebook: Pick<Notebook, "id" | "slug">) =>
   notebook.slug === "inbox" || notebook.id === "nb_inbox" || notebook.id.endsWith("_inbox");
 
-// Removes the notebook, its descendants and the notes they contain. Ids are
-// leaves-first so a server that still deletes one notebook at a time can apply
-// them in order; notes are soft-deleted locally the same way the API trashes
-// them, so they stay recoverable from the trash.
-export const deleteLocalNotebookTree = async (scope: string, notebookId: string) => {
-  const { notebooks } = await listLocalNotebooks(scope);
+// Return IDs leaves-first for queued empty-notebook deletes on older servers.
+export const deleteLocalNotebookTree = async (scope: string, notebookId: string, includeNotes = false) => {
+  const notebooks = await localDb.notebooks.where("scope").equals(scope).toArray();
   const ids = getNotebookDescendantIds(notebooks, notebookId);
   const idSet = new Set(ids);
-  const selected = notebooks.filter((notebook) => idSet.has(notebook.id));
-  if (selected.length === 0) return [notebookId];
-  if (selected.some((notebook) => isProtectedInboxNotebook(notebook))) throw new Error("inbox_not_deletable");
-  const deletedAt = new Date().toISOString();
-  const memosToTrash = (await localDb.memos.where("scope").equals(scope).toArray())
-    .filter((memo) => !memo.isDeleted && memo.notebookId !== null && idSet.has(memo.notebookId));
-  await localDb.transaction("rw", [localDb.notebooks, localDb.memos], async () => {
-    await Promise.all(selected.map((notebook) => localDb.notebooks.delete([scope, notebook.id])));
-    if (memosToTrash.length > 0) {
-      await localDb.memos.bulkPut(memosToTrash.map((memo) => ({ ...memo, isDeleted: true, deletedAt })));
-    }
-  });
+  if (notebooks.some((notebook) => idSet.has(notebook.id) && isProtectedInboxNotebook(notebook))) {
+    throw new Error("inbox_not_deletable");
+  }
+  const activeMemos = localDb.memos.where("notebookId").anyOf(ids)
+    .filter((memo) => memo.scope === scope && !memo.isDeleted);
+  if (includeNotes) {
+    const now = new Date().toISOString();
+    await activeMemos.modify((memo) => {
+      memo.isDeleted = true;
+      memo.deletedAt = now;
+      memo.updatedAt = now;
+    });
+  } else if (await activeMemos.first()) {
+    throw new NotebookNotEmptyError();
+  }
+  await localDb.notebooks.bulkDelete(ids.map((id) => [scope, id]));
   return [...ids].reverse();
 };
 
@@ -602,13 +605,16 @@ export const readNotebookSyncGuards = async (scope: string) => {
     .filter((item) => item.scope === scope);
   const pendingDeleteIds = new Set<string>();
   const pendingCreateIds = new Set<string>();
+  const pendingUpdateIds = new Set<string>();
   for (const item of items) {
+    if (item.kind === "notebook.update") pendingUpdateIds.add(item.memoId);
     if (item.kind === "notebook.create") {
       pendingCreateIds.add(item.memoId);
       const temporaryId = (item.payload as { temporaryId?: unknown }).temporaryId;
       if (typeof temporaryId === "string" && temporaryId.length > 0) pendingCreateIds.add(temporaryId);
     }
-    if (item.kind !== "notebook.delete" || (item.status !== "pending" && item.status !== "syncing")) continue;
+    if ((item.kind !== "notebook.delete" && item.kind !== "notebook.trash")
+      || (item.status !== "pending" && item.status !== "syncing")) continue;
     const payload = item.payload as { notebookId?: unknown; notebookIds?: unknown };
     if (typeof payload.notebookId === "string") pendingDeleteIds.add(payload.notebookId);
     if (Array.isArray(payload.notebookIds)) {
@@ -618,7 +624,7 @@ export const readNotebookSyncGuards = async (scope: string) => {
     }
     if (item.memoId) pendingDeleteIds.add(item.memoId);
   }
-  return { pendingDeleteIds, pendingCreateIds };
+  return { pendingDeleteIds, pendingCreateIds, pendingUpdateIds };
 };
 
 export const reconcileLocalNotebooks = async (
@@ -626,6 +632,7 @@ export const reconcileLocalNotebooks = async (
   remoteNotebooks: Notebook[],
   pendingDeleteIds: ReadonlySet<string>,
   pendingCreateIds: ReadonlySet<string>,
+  pendingUpdateIds: ReadonlySet<string>,
 ) => {
   const blocked = notebooksBlockedByPendingDeletes(remoteNotebooks, pendingDeleteIds);
   const remoteIds = new Set(remoteNotebooks.map((notebook) => notebook.id));
@@ -635,14 +642,25 @@ export const reconcileLocalNotebooks = async (
     return pendingCreateIds.has(notebook.id) || notebook.id.startsWith("local_");
   };
 
-  await localDb.transaction("rw", localDb.notebooks, async () => {
+  return localDb.transaction("rw", localDb.notebooks, async () => {
     const local = await localDb.notebooks.where("scope").equals(scope).toArray();
+    const localById = new Map(local.map((notebook) => [notebook.id, notebook]));
+    let changed = false;
     for (const notebook of local) {
-      if (!keep(notebook)) await localDb.notebooks.delete([scope, notebook.id]);
+      if (keep(notebook)) continue;
+      await localDb.notebooks.delete([scope, notebook.id]);
+      changed = true;
     }
     for (const notebook of remoteNotebooks) {
-      if (keep(notebook)) await localDb.notebooks.put({ ...notebook, scope });
+      if (!keep(notebook)) continue;
+      const current = localById.get(notebook.id);
+      const incoming = { ...notebook, scope };
+      if (current && (pendingUpdateIds.has(notebook.id)
+        || (Object.keys({ ...current, ...incoming }) as (keyof LocalNotebook)[]).every((key) => current[key] === incoming[key]))) continue;
+      await localDb.notebooks.put(incoming);
+      changed = true;
     }
+    return changed;
   });
 };
 
@@ -840,8 +858,12 @@ export const deleteLocalMemo = async (scope: string, memoId: string, permanent =
 export const restoreLocalMemo = async (scope: string, memoId: string) => {
   const memo = await getLocalMemo(scope, memoId);
   if (!memo) return;
+  const notebook = await getLocalNotebook(scope, memo.notebookId);
+  const inbox = notebook ? null : await localDb.notebooks.where("scope").equals(scope)
+    .filter(isProtectedInboxNotebook).first();
   await putLocalMemo(scope, {
     ...memo,
+    notebookId: inbox?.id ?? memo.notebookId,
     isDeleted: false,
     deletedAt: null,
     updatedAt: new Date().toISOString(),
@@ -867,6 +889,8 @@ export const clearLocalScope = async (scope: string) => {
   await Promise.all(scopedResources
     .filter((resource) => resource.id.startsWith("local_resource_"))
     .map((resource) => removeCachedLocalResourceBytes(resource.url)));
+  // Unapplied AI body drafts live in their own database (#652 PR B).
+  await clearAiBodyDraftScope(scope);
 };
 
 export type { LocalMemo, LocalNotebook };

@@ -190,6 +190,31 @@ assert.equal(search.memos[0].structuredTable, false, "an ordinary note is not a 
 assert.equal(Object.hasOwn(search.memos[0], "diagramPreview"), false);
 assert.equal(Object.hasOwn(search.memos[0], "tablePreview"), false);
 assert.equal(Object.hasOwn(search.memos[0], "contentMarkdown"), false, "list rows must not include the document payload");
+
+// #751: the editor sends an empty title for an untitled note. Local saves keep
+// that as null, while the server returns the canonical default after sync.
+const untitled = (await request("memo.create", {
+  notebookId: inbox.id, title: "无标题笔记", contentMarkdown: "English 正文", tags: [],
+})).memo;
+const searchUntitled = () => request("memo.list", { notebookId: inbox.id, q: "无标题笔记", limit: 20 });
+assert.deepEqual((await searchUntitled()).memos.map((memo) => memo.id), [untitled.id]);
+const editedUntitled = (await request("memo.update", {
+  memoId: untitled.id, expectedRevision: untitled.revision, expectedContentHash: untitled.contentHash,
+  title: "", contentJson: { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "English 正文 edited" }] }] },
+  contentMarkdown: "English 正文 edited", contentText: "English 正文 edited", tags: [],
+})).memo;
+assert.equal(editedUntitled.title, null, "search must not rewrite the saved title");
+const untitledResults = await searchUntitled();
+assert.deepEqual(untitledResults.memos.map((memo) => memo.id), [untitled.id], "local autosave must not hide an untitled search result");
+assert.equal(untitledResults.totalCount, 1, "search count must include the local null title");
+await request("memo.update", {
+  memoId: untitled.id, expectedRevision: editedUntitled.revision, expectedContentHash: editedUntitled.contentHash,
+  title: "Explicit title", contentJson: editedUntitled.contentJson,
+  contentMarkdown: editedUntitled.contentMarkdown, contentText: editedUntitled.contentText, tags: [],
+});
+assert.equal((await searchUntitled()).totalCount, 0, "a genuinely nonmatching title must leave the search");
+await request("memo.delete", { memoId: untitled.id, permanent: true });
+
 const assertListMetadata = async (title, markdown) => {
   const created = await request("memo.create", { notebookId: inbox.id, title, contentMarkdown: markdown, tags: [] });
   const listed = (await request("memo.list", { q: title, limit: 20 })).memos.find((memo) => memo.id === created.memo.id);
@@ -376,8 +401,13 @@ await request("resource.cache", {
     height: null,
   },
 });
+assert.deepEqual(await request("resource.integrity", { resourceId: "resource-from-merge-source" }), { byteSize: 42, sha256: "resource-hash" });
+assert.equal(await request("resource.integrity", { resourceId: "missing-resource" }), null);
 const merged = await request("memo.merge", { memoIds: [first.memo.id, second.memo.id] });
 assert.equal(merged.memo.sourceMemoIds.length, 2);
+assert.equal(merged.memo.contentJson.content.filter(node => node.type === "edgeeverMergeDivider").length, 1, "desktop merge must store a real divider node");
+assert.ok(merged.memo.contentMarkdown.includes("<!-- edgeever:merge-divider -->\n\n---"), "merge divider semantics must survive Markdown export");
+assert.ok(!merged.memo.contentText.includes("edgeever:merge-divider"), "internal divider markers must not appear in text previews");
 const trash = await request("memo.list", { trash: true, limit: 20 });
 assert.ok(trash.memos.some((memo) => memo.id === first.memo.id));
 const mergeOutbox = (await request("sync.outbox.list", { limit: 200 })).items.find((item) => item.kind === "memo.merge" && item.entityId === merged.memo.id);
@@ -516,16 +546,21 @@ assert.equal(remainingNotebookIds.has(lawNotebook.id), false, "an empty child no
 assert.equal(remainingNotebookIds.has(historyNotebook.id), false, "every empty descendant should be deleted with the parent");
 const blockedNotebook = (await request("notebook.create", { name: "仍有笔记" })).notebook;
 const blockedChild = (await request("notebook.create", { name: "子笔记本", parentId: blockedNotebook.id })).notebook;
-await request("memo.create", { notebookId: blockedChild.id, title: "还在", contentMarkdown: "keep", tags: [] });
-const cascadeDelete = await request("notebook.delete", { notebookId: blockedNotebook.id });
-assert.equal(cascadeDelete.memoCount, 1, "the note inside the child notebook is trashed with the parent");
+const notebookTrashMemo = (await request("memo.create", { notebookId: blockedChild.id, title: "还在", contentMarkdown: "keep", tags: [] })).memo;
+await assert.rejects(request("notebook.delete", { notebookId: blockedNotebook.id }), /notebook_not_empty/);
 const blockedNotebookIds = new Set((await request("notebook.list")).notebooks.map((notebook) => notebook.id));
-assert.equal(blockedNotebookIds.has(blockedNotebook.id), false, "a notebook with notes in a child should be deleted");
-assert.equal(blockedNotebookIds.has(blockedChild.id), false, "a child notebook should be deleted with its parent");
-const trashedMemos = (await request("memo.list", { trash: true, limit: 50 })).memos;
-assert.equal(trashedMemos.some((memo) => memo.title === "还在"), true, "the trashed note stays recoverable");
-const deletedMemos = (await request("memo.list", { notebookId: blockedChild.id, limit: 50 })).memos;
-assert.equal(deletedMemos.length, 0, "the trashed note leaves the notebook");
+assert.equal(blockedNotebookIds.has(blockedNotebook.id), true, "a notebook with notes in a child should stay");
+assert.equal(blockedNotebookIds.has(blockedChild.id), true, "a child notebook that still has notes should stay");
+await request("notebook.trash", { notebookId: blockedNotebook.id });
+const trashedNotebookIds = new Set((await request("notebook.list")).notebooks.map((notebook) => notebook.id));
+assert.equal(trashedNotebookIds.has(blockedNotebook.id), false);
+assert.equal(trashedNotebookIds.has(blockedChild.id), false);
+assert.equal((await request("memo.get", { memoId: notebookTrashMemo.id, includeDeleted: true })).memo.isDeleted, true);
+const trashAction = (await request("sync.outbox.list", { limit: 200 })).items.find((item) => item.kind === "notebook.trash");
+assert.deepEqual(trashAction.payload, { notebookId: blockedNotebook.id, notebookIds: [blockedChild.id, blockedNotebook.id] });
+const restoredChildMemo = (await request("memo.restore", { memoId: notebookTrashMemo.id })).memo;
+assert.equal(restoredChildMemo.notebookId, inbox.id);
+assert.equal(restoredChildMemo.contentMarkdown, "keep");
 
 // Reproduce the installed client's failed notebook acknowledgement with notes
 // and a child already referring to the placeholder.
@@ -609,6 +644,37 @@ const pulledAppearance = { ...changedAppearance, textColor: "#16a34a", isBold: f
 await request("sync.apply", { changes: [{ entityType: "notebook", operation: "upsert", entityId: appearanceBook.id, notebook: pulledAppearance }] });
 for (const key of Object.keys(appearance)) assert.equal((await readAppearance())[key], pulledAppearance[key]);
 
+// Offline sources must become cloud ids inside a queued merge, and a merge
+// result must support another queued merge and an immediate editor autosave.
+const offlineSources = await Promise.all(["one", "two", "three"].map(async (body) => (
+  await request("memo.create", { notebookId: inbox.id, contentMarkdown: body })
+).memo));
+const offlineMerge = (await request("memo.merge", { memoIds: offlineSources.slice(0, 2).map(memo => memo.id) })).memo;
+const chainedMerge = (await request("memo.merge", { memoIds: [offlineMerge.id, offlineSources[2].id] })).memo;
+const readQueuedMerge = async (memoId) => (await request("sync.outbox.list", { limit: 200 })).items.find(item => item.kind === "memo.merge" && item.entityId === memoId);
+for (const [index, source] of offlineSources.entries()) {
+  const create = (await request("sync.outbox.list", { limit: 200 })).items.find(item => item.kind === "memo.create" && item.entityId === source.id);
+  await request("sync.outbox.ack", { id: create.id, version: create.version, remoteMemo: { ...source, id: `memo_offline_source_${index}` } });
+}
+const readyMerge = await readQueuedMerge(offlineMerge.id);
+assert.deepEqual(readyMerge.payload.memoIds, ["memo_offline_source_0", "memo_offline_source_1"]);
+assert.ok(readyMerge.version > 1, "source remapping must invalidate stale queued merge versions");
+const cloudMerge = { ...offlineMerge, id: "memo_offline_merge_cloud", sourceMemoIds: readyMerge.payload.memoIds, contentHash: "cloud-merge-hash" };
+await request("sync.outbox.ack", { id: readyMerge.id, version: readyMerge.version, remoteMemo: cloudMerge });
+const readyChainedMerge = await readQueuedMerge(chainedMerge.id);
+assert.deepEqual(readyChainedMerge.payload.memoIds, [cloudMerge.id, "memo_offline_source_2"]);
+const cloudChainedMerge = { ...chainedMerge, id: "memo_chained_merge_cloud", sourceMemoIds: readyChainedMerge.payload.memoIds, contentHash: "cloud-chained-merge-hash" };
+await request("sync.outbox.ack", { id: readyChainedMerge.id, version: readyChainedMerge.version, remoteMemo: cloudChainedMerge });
+await request("memo.update", {
+  memoId: cloudChainedMerge.id,
+  contentMarkdown: "edited immediately after merge sync",
+  expectedRevision: chainedMerge.revision,
+  expectedContentHash: chainedMerge.contentHash,
+});
+const mergedUpdate = (await request("sync.outbox.list", { limit: 200 })).items.find(item => item.kind === "memo.update" && item.entityId === cloudChainedMerge.id);
+assert.equal(mergedUpdate.payload.expectedContentHash, cloudChainedMerge.contentHash, "an autosave must use the acknowledged merge's cloud base");
+assert.equal(mergedUpdate.payload.contentMarkdown, "edited immediately after merge sync");
+
 child.stdin.end();
 await new Promise((resolve) => child.once("close", resolve));
-console.log(JSON.stringify({ ok: true, checked: ["notebook.appearance.roundtrip-sync-rollback", "memo.create", "memo.list.search", "memo.list.noteKind", "memo.list.tag", "memo.list.subtree", "memo.update", "memo.update.coalesce", "memo.revisions", "memo.restoreRevision", "memo.revision.cache", "tag.rename", "memo.moveBatch", "memo.pinBatch", "memo.deleteBatch", "memo.restore", "memo.emptyTrash", "memo.merge", "template.cache", "template.create.payload", "template.delete", "storage.backup", "storage.backups", "storage.restore", "sync.apply.merge-page-order", "sync.apply.deleted-notebook", "sync.apply.renamed-inbox", "sync.outbox", "sync.outbox.notebook-remap", "sync.outbox.notebook-remap-rollback", "sync.outbox.retry", "sync.outbox.recoverMemoUpdate", "sync.outbox.discard", "notebook.delete.empty-tree", "notebook.delete.cascade-trash"] }));
+console.log(JSON.stringify({ ok: true, checked: ["notebook.appearance.roundtrip-sync-rollback", "memo.create", "memo.list.search", "memo.list.untitled", "memo.list.noteKind", "memo.list.tag", "memo.list.subtree", "memo.update", "memo.update.coalesce", "memo.revisions", "memo.restoreRevision", "memo.revision.cache", "tag.rename", "memo.moveBatch", "memo.pinBatch", "memo.deleteBatch", "memo.restore", "memo.emptyTrash", "memo.merge", "template.cache", "template.create.payload", "template.delete", "storage.backup", "storage.backups", "storage.restore", "sync.apply.merge-page-order", "sync.apply.deleted-notebook", "sync.apply.renamed-inbox", "sync.outbox", "sync.outbox.notebook-remap", "sync.outbox.notebook-remap-rollback", "sync.outbox.retry", "sync.outbox.recoverMemoUpdate", "sync.outbox.discard", "notebook.delete.empty-tree", "notebook.delete.not-empty"] }));

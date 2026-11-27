@@ -208,9 +208,16 @@ fn active_notebook_tree(
         .map_err(|e| e.to_string())
 }
 
-pub(crate) fn delete_notebook(database: &Connection, params: &Value) -> Result<Value, String> {
+pub(crate) fn delete_notebook(
+    database: &Connection,
+    params: &Value,
+    include_notes: bool,
+) -> Result<Value, String> {
     let notebook_id = string_param(params, "notebookId")?;
-    let current_slug: Option<Option<String>> = database
+    let tx = database
+        .unchecked_transaction()
+        .map_err(|e| e.to_string())?;
+    let current_slug: Option<Option<String>> = tx
         .query_row(
             "SELECT slug FROM notebooks WHERE id = ?1",
             [&notebook_id],
@@ -225,18 +232,8 @@ pub(crate) fn delete_notebook(database: &Connection, params: &Value) -> Result<V
         return Err("inbox_not_deletable".to_owned());
     }
 
-    let tree = active_notebook_tree(database, &notebook_id)?;
+    let tree = active_notebook_tree(&tx, &notebook_id)?;
     if tree.is_empty() {
-        let exists: bool = database
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM notebooks WHERE id = ?1)",
-                [&notebook_id],
-                |row| row.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if !exists {
-            return Err(format!("Notebook not found: {notebook_id}"));
-        }
         return Ok(json!({ "ok": true }));
     }
     if tree
@@ -246,76 +243,50 @@ pub(crate) fn delete_notebook(database: &Connection, params: &Value) -> Result<V
         return Err("inbox_not_deletable".to_owned());
     }
 
-    // Notes anywhere in the subtree go to the trash together with the
-    // notebooks, so deleting a parent is never blocked by descendants.
-    let trashed_memo_ids: Vec<String> = database
-        .prepare(
-            "WITH RECURSIVE tree(id) AS (
-               SELECT id FROM notebooks WHERE id = ?1
-               UNION ALL
-               SELECT n.id FROM notebooks n
-               INNER JOIN tree ON n.parent_id = tree.id
-               WHERE n.is_deleted = 0
-             )
-             SELECT m.id FROM memos m
-             WHERE m.is_deleted = 0 AND m.notebook_id IN (
-               SELECT n.id FROM notebooks n INNER JOIN tree ON tree.id = n.id WHERE n.is_deleted = 0
-             )",
-        )
-        .and_then(|mut statement| {
-            statement
-                .query_map([&notebook_id], |row| row.get(0))
-                .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
-        })
-        .map_err(|e| e.to_string())?;
-
     let ids: Vec<String> = tree.iter().map(|notebook| notebook.id.clone()).collect();
-    let tx = database
-        .unchecked_transaction()
-        .map_err(|e| e.to_string())?;
-    for memo_id in &trashed_memo_ids {
+    let ids_json = json!(ids).to_string();
+    if include_notes {
         tx.execute(
             "UPDATE memos
-             SET is_deleted = 1,
-                 deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+             SET is_deleted = 1, deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-             WHERE id = ?1 AND is_deleted = 0",
-            [memo_id],
+             WHERE notebook_id IN (SELECT value FROM json_each(?1)) AND is_deleted = 0",
+            [&ids_json],
         )
         .map_err(|e| e.to_string())?;
-        enqueue_change(
-            &tx,
-            "memo.delete",
-            memo_id,
-            &json!({ "memoId": memo_id, "permanent": false }),
-        )?;
+    } else {
+        let has_memos: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM memos
+             WHERE notebook_id IN (SELECT value FROM json_each(?1)) AND is_deleted = 0)",
+                [&ids_json],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if has_memos {
+            return Err("notebook_not_empty".to_owned());
+        }
     }
-    for id in &ids {
-        tx.execute(
-            "UPDATE notebooks
-             SET is_deleted = 1,
-                 deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
-                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-             WHERE id = ?1 AND is_deleted = 0
-               AND slug <> 'inbox' AND id <> 'nb_inbox' AND id NOT GLOB '*_inbox'",
-            [id],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    // Leaves are ordered before parents so an older server can delete one
-    // empty notebook at a time. A current server also accepts the root alone.
+    tx.execute(
+        "UPDATE notebooks
+         SET is_deleted = 1, deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+         WHERE id IN (SELECT value FROM json_each(?1)) AND is_deleted = 0",
+        [&ids_json],
+    )
+    .map_err(|e| e.to_string())?;
     enqueue_change(
         &tx,
-        "notebook.delete",
+        if include_notes {
+            "notebook.trash"
+        } else {
+            "notebook.delete"
+        },
         &notebook_id,
         &json!({ "notebookId": notebook_id, "notebookIds": ids }),
     )?;
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(json!({
-        "ok": true,
-        "memoIds": trashed_memo_ids,
-        "memoCount": trashed_memo_ids.len(),
-    }))
+    Ok(json!({ "ok": true }))
 }
 
 pub(crate) fn restore_notebook(database: &Connection, params: &Value) -> Result<Value, String> {
@@ -492,6 +463,16 @@ pub(crate) fn list_resources(database: &Connection, params: &Value) -> Result<Va
     let resources: Result<Vec<_>, _> = rows.collect();
     let stats = database.query_row("SELECT COUNT(*), COALESCE(SUM(byte_size), 0), COALESCE(SUM(CASE WHEN kind = 'image' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN kind = 'attachment' THEN 1 ELSE 0 END), 0) FROM resources WHERE is_deleted = 0", [], |row| Ok(json!({ "totalCount": row.get::<_, i64>(0)?, "totalBytes": row.get::<_, i64>(1)?, "imageCount": row.get::<_, i64>(2)?, "attachmentCount": row.get::<_, i64>(3)? }))).map_err(|e| e.to_string())?;
     Ok(json!({ "resources": resources.map_err(|e| e.to_string())?, "summary": stats }))
+}
+
+// Point lookup for cache validation; never scan the attachment catalog per opening.
+pub(crate) fn resource_integrity(database: &Connection, params: &Value) -> Result<Value, String> {
+    let id = string_param(params, "resourceId")?;
+    database.query_row(
+        "SELECT byte_size, sha256 FROM resources WHERE id = ?1 AND is_deleted = 0",
+        [&id],
+        |row| Ok(json!({ "byteSize": row.get::<_, i64>(0)?, "sha256": row.get::<_, Option<String>>(1)? })),
+    ).optional().map(|value| value.unwrap_or(Value::Null)).map_err(|e| e.to_string())
 }
 
 pub(crate) fn cache_resource(database: &Connection, params: &Value) -> Result<Value, String> {

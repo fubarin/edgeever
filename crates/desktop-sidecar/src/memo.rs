@@ -2,6 +2,7 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 
 use crate::note_summary::note_list_metadata;
+use crate::sync::resolve_active_notebook_id;
 use crate::{
     bool_param, content_hash, enqueue_change, markdown_doc, memo_remap_base_key, now_id,
     resolve_remapped_memo_base, string_param, tags_from_json,
@@ -317,10 +318,26 @@ pub(crate) fn merge_memos(database: &Connection, params: &Value) -> Result<Value
         .unwrap_or_default();
     tags.sort();
     tags.dedup();
-    let markdown = markdowns.join("\n\n---\n\n");
-    let content_json = markdown_doc(&markdown);
+    let markdown = markdowns.join("\n\n<!-- edgeever:merge-divider -->\n\n---\n\n");
+    let mut content = Vec::new();
+    for (index, section) in markdowns.iter().enumerate() {
+        if index > 0 {
+            content.push(json!({ "type": "edgeeverMergeDivider" }));
+        }
+        if let Some(nodes) = markdown_doc(section)
+            .get("content")
+            .and_then(Value::as_array)
+        {
+            content.extend(nodes.iter().cloned());
+        }
+    }
+    let content_json = json!({ "type": "doc", "content": content });
     let content_json_text = content_json.to_string();
-    let content_text = markdown.lines().collect::<Vec<_>>().join(" ");
+    let content_text = markdowns
+        .iter()
+        .flat_map(|section| section.lines())
+        .collect::<Vec<_>>()
+        .join(" ");
     let id = now_id("memo_local");
     let source_ids = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_owned());
     let tx = database
@@ -453,7 +470,7 @@ pub(crate) fn list_memos(database: &Connection, params: &Value) -> Result<Value,
         .unwrap_or(0)
         .max(0);
     let where_clause = format!(
-        "m.is_deleted = ?1 AND (?2 = '' OR lower(COALESCE(m.title, '') || ' ' || m.excerpt || ' ' || c.content_text || ' ' || m.tags_json) LIKE '%' || lower(?2) || '%')
+        "m.is_deleted = ?1 AND (?2 = '' OR lower(COALESCE(NULLIF(m.title, ''), '无标题笔记') || ' ' || m.excerpt || ' ' || c.content_text || ' ' || m.tags_json) LIKE '%' || lower(?2) || '%')
             AND (?3 IS NULL OR m.notebook_id = ?3)
             AND (?4 = '[]' OR m.notebook_id IN (SELECT value FROM json_each(?4)))
             AND (?5 = '' OR EXISTS (
@@ -726,16 +743,25 @@ pub(crate) fn delete_memo(database: &Connection, params: &Value) -> Result<Value
 
 pub(crate) fn restore_memo(database: &Connection, params: &Value) -> Result<Value, String> {
     let memo_id = string_param(params, "memoId")?;
-    let changed = database.execute("UPDATE memos SET is_deleted = 0, deleted_at = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?1", [&memo_id]).map_err(|e| e.to_string())?;
-    if changed == 0 {
-        return Err(format!("Memo not found: {memo_id}"));
-    }
-    enqueue_change(
-        database,
-        "memo.restore",
-        &memo_id,
-        &json!({ "memoId": memo_id }),
-    )?;
+    let tx = database
+        .unchecked_transaction()
+        .map_err(|e| e.to_string())?;
+    let original_notebook_id: String = tx
+        .query_row(
+            "SELECT notebook_id FROM memos WHERE id = ?1",
+            [&memo_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let notebook_id = resolve_active_notebook_id(&tx, &original_notebook_id)?;
+    tx.execute(
+        "UPDATE memos SET notebook_id = ?1, is_deleted = 0, deleted_at = NULL,
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?2",
+        rusqlite::params![notebook_id, memo_id],
+    )
+    .map_err(|e| e.to_string())?;
+    enqueue_change(&tx, "memo.restore", &memo_id, &json!({ "memoId": memo_id }))?;
+    tx.commit().map_err(|e| e.to_string())?;
     memo_value(database, &memo_id, true)
 }
 
